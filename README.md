@@ -1,12 +1,17 @@
-# 医疗 AI 数据层联调
+# RAGFlow + Docling
 
-这套本地环境用 Docling Serve 解析制度 PDF，RAGFlow 负责切分、索引和问答，Ollama 提供本地向量模型和聊天模型。架构和验收标准见 [决策文档](DECISIONS.md)。
+一个用于文档解析、知识库检索和带引用问答的本地项目。Docling Serve 解析 PDF，RAGFlow 负责切片、索引和检索，Elasticsearch 存储索引，Ollama 提供 Embedding 和聊天模型。部署配置和版本选择见 [DECISIONS.md](DECISIONS.md)。
 
-## 启动
+## 快速开始
 
-克隆后先运行 `git submodule update --init --recursive`，获取固定版本的上游源码。
+克隆仓库并拉取固定版本的上游子模块。
 
-Apple Silicon 使用 Colima。首次启动会下载上游镜像、解析模型和 Ollama 模型。
+```sh
+git clone --recurse-submodules https://github.com/zhaotianlong79-art/medical-ragflow-docling.git
+cd medical-ragflow-docling
+```
+
+在 Apple Silicon 上，可以使用 Colima 启动 Docker 环境。首次启动需要下载容器镜像和模型。
 
 ```sh
 brew install colima docker docker-compose
@@ -18,28 +23,16 @@ colima ssh --profile medical-ai -- sudo sysctl -w vm.max_map_count=262144
 ./compose-local exec -T ollama ollama pull qwen2.5:0.5b
 ```
 
-打开 http://127.0.0.1:8080 注册本地账户。在模型供应商中添加 Ollama 实例，地址填 `http://ollama:11434`。添加 `nomic-embed-text:v1.5` 作为 Embedding 模型，添加 `qwen2.5:0.5b` 作为 Chat 模型，分别设为默认模型。在 API 管理中创建 API Token。
+打开 [RAGFlow](http://127.0.0.1:8080) 并注册本地账户。在模型供应商设置里添加 Ollama 实例，地址填 `http://ollama:11434`。将 `nomic-embed-text:v1.5` 设为默认 Embedding 模型，将 `qwen2.5:0.5b` 设为默认聊天模型。
 
-## 验收
+如果容器下载模型时报告 `redirect target not allowed`，在项目根目录运行 `python3 scripts/import-models.py`，通过宿主机下载并校验模型，再导入 Ollama。
+
+## 验证
 
 ```sh
 python3 scripts/smoke.py
 ```
 
-脚本首先用一页合成制度 PDF 核对 Docling 返回的文本和原文位置。将 API Token 通过环境变量 `RAGFLOW_API_TOKEN` 传入后，脚本还会创建独立的测试知识库并验证上传、解析、检索和带出处的问答。测试知识库会保留，便于在页面查看。
+脚本使用一份示例 PDF 检查 Docling 返回的文本和原文位置。在 RAGFlow 的 API 管理中创建令牌，并通过环境变量 `RAGFLOW_API_TOKEN` 传给脚本，即可继续验证上传、索引、检索和带引用的问答。脚本会保留测试知识库，方便在网页中查看。
 
-停止项目可用 `./compose-local stop`。已有数据保存在 Compose 卷中。
-
-如果容器拉模型时报告 `redirect target not allowed`，从工作区根目录运行 `python3 scripts/import-models.py`。脚本通过宿主机下载官方模型，逐层核对 SHA-256 后导入 Ollama 数据卷。
-
-## 本机实测结果
-
-2026-12-01 在 Apple Silicon 的 Colima 环境中验证通过。
-
-| 验收项 | 结果 |
-| --- | --- |
-| RAGFlow 服务及依赖 | API 健康检查通过，Web 返回 HTTP 200 |
-| Docling 解析 | 返回合成制度条款及原文位置 |
-| RAGFlow 调用 Docling | 容器间 `POST /v1/convert/source` 返回 HTTP 200 |
-| 索引和检索 | 成功写入 Elasticsearch，检索命中对应条款 |
-| 问答引用 | 返回 “The report collection desk closes at 16:45 on Friday. [ID:0]”，引用内容与原条款一致 |
+用 `./compose-local stop` 停止服务。数据保存在 Compose 卷中。
