@@ -1,0 +1,23 @@
+services:
+  ragflow-cpu:
+    environment:
+      DOCLING_SERVER_URL: http://docling:5001
+      ALLOW_ANY_HOST: "true"
+    ports: !override
+      - "127.0.0.1:8080:80"
+      - "127.0.0.1:9380:9380"
+  es01:
+    ports: !reset []
+    mem_limit: 2g
+    environment:
+      ES_JAVA_OPTS: "-Xms768m -Xmx768m"
+  mysql:
+    ports: !reset []
+  minio:
+    ports: !reset []
+  kvrocks:
+    ports: !reset []
+  nats:
+    ports: !reset []
+  clickhouse:
+    ports: !reset []

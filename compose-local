@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+export COMPOSE_PROFILES=elasticsearch,cpu,metadata-mysql
+export DOCKER_CONTEXT="${DOCKER_CONTEXT:-colima-medical-ai}"
+exec docker-compose -f compose.yml "$@"
