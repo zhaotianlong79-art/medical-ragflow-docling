@@ -2,7 +2,23 @@
 
 一个用于文档解析、知识库检索和带引用问答的本地项目。Docling Serve 解析 PDF，RAGFlow 负责切片、索引和检索，Elasticsearch 存储索引，Ollama 提供 Embedding 和聊天模型。部署配置和版本选择见 [DECISIONS.md](DECISIONS.md)。
 
-## 快速开始
+## 轻量 Docker 部署
+
+轻量版是一个独立的文档检索 API。它使用 Docling 的原生 PDF 文本提取和 SQLite 全文索引，单容器运行。支持上传带文本层的 PDF、按页切片、检索原文并返回页码。扫描件 OCR、表格结构识别、向量检索和生成式问答使用下文的完整部署。
+
+```sh
+docker compose -f compose.lite.yml up -d --build
+curl -fsS http://127.0.0.1:8090/health
+curl -fsS -X POST http://127.0.0.1:8090/documents \
+  -H 'Content-Type: application/pdf' --data-binary @lite/example.pdf
+curl -fsSG http://127.0.0.1:8090/search --data-urlencode 'q=report collection'
+```
+
+启动后可在 [API 文档](http://127.0.0.1:8090/docs) 试用接口。默认监听本机 8090 端口，索引保存在 Docker 命名卷中。镜像可用 `docker save ragflow-docling-lite:0.1.0 -o ragflow-docling-lite.tar` 导出，接收方用 `docker load -i ragflow-docling-lite.tar` 导入，并用 `docker compose -f compose.lite.yml up -d --no-build` 启动。
+
+预构建镜像目前已在 Apple Silicon 的 `linux/arm64` 环境验证。其他架构可以用上方命令在目标机器上构建。
+
+## 完整部署
 
 克隆仓库即可获得集成配置和源码。
 
