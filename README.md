@@ -4,10 +4,14 @@
 
 ## 快速开始
 
-克隆仓库并拉取固定版本的上游子模块。
+克隆仓库即可获得集成配置和源码。
+
+- [RAGFlow 源码](upstream/ragflow)
+- [Docling 源码](upstream/docling)
+- [Docling Serve 源码](upstream/docling-serve)
 
 ```sh
-git clone --recurse-submodules https://github.com/zhaotianlong79-art/medical-ragflow-docling.git
+git clone https://github.com/zhaotianlong79-art/medical-ragflow-docling.git
 cd medical-ragflow-docling
 ```
 

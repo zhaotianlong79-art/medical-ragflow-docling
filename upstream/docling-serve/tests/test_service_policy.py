@@ -1,0 +1,725 @@
+from typing import Annotated, Literal
+
+import pytest
+from fastapi import HTTPException
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
+
+from docling.datamodel.service.chunking import HybridChunkerOptions
+from docling.datamodel.service.options import ConvertDocumentsOptions
+from docling.datamodel.service.requests import (
+    AzureBlobSourceRequest,
+    BatchConvertSourcesRequest,
+    ConvertSourcesRequest,
+    FileSourceRequest,
+    GoogleCloudStorageSourceRequest,
+    GoogleDriveSourceRequest,
+    HttpSourceRequest,
+    S3SourceRequest,
+    make_request_model,
+)
+from docling.datamodel.service.targets import (
+    AzureBlobTarget,
+    GoogleCloudStorageTarget,
+    GoogleDriveTarget,
+    InBodyTarget,
+    PresignedUrlTarget,
+    S3Target,
+)
+from docling_jobkit.connectors.connector_factory import SourceConnectorFactory
+from docling_jobkit.connectors.source_processor import BaseSourceProcessor
+from docling_jobkit.convert.manager import SUPPORTED_PIPELINES
+
+from docling_serve.capabilities import build_capabilities
+from docling_serve.datamodel.convert import ConvertDocumentsRequestOptions
+from docling_serve.policy import (
+    ALL_SOURCE_TYPES,
+    ALL_TARGET_TYPES,
+    _source_kinds,
+    build_batch_request_model,
+    build_service_policy,
+    normalize_convert_options,
+    normalize_request,
+    validate_batch_convert_request,
+    validate_chunk_request,
+    validate_convert_options,
+    validate_convert_request,
+    validate_source_target_pairing,
+    validate_target_kind,
+)
+from docling_serve.settings import DoclingServeSettings
+
+
+def test_convert_options_shim_points_to_shared_type():
+    assert ConvertDocumentsRequestOptions is ConvertDocumentsOptions
+
+
+def test_page_range_serializes_to_json_array():
+    options = ConvertDocumentsOptions(page_range=(2, 5))
+
+    assert options.model_dump(mode="json")["page_range"] == [2, 5]
+
+
+def test_normalize_convert_options_sets_default_timeout():
+    policy = build_service_policy(DoclingServeSettings())
+
+    normalized = normalize_convert_options(ConvertDocumentsOptions(), policy)
+
+    assert normalized.document_timeout == policy.max_document_timeout
+
+
+def test_normalize_convert_options_placeholder_disables_images():
+    policy = build_service_policy(DoclingServeSettings())
+
+    # include_images defaults to True; placeholder must not fail on that default,
+    # it should coerce the include_* flags off instead.
+    normalized = normalize_convert_options(
+        ConvertDocumentsOptions(
+            image_export_mode="placeholder", include_page_images=True
+        ),
+        policy,
+    )
+
+    assert normalized.include_images is False
+    assert normalized.include_page_images is False
+
+
+def test_normalize_convert_options_preserves_images_for_non_placeholder():
+    policy = build_service_policy(DoclingServeSettings())
+
+    normalized = normalize_convert_options(
+        ConvertDocumentsOptions(
+            image_export_mode="referenced", include_page_images=True
+        ),
+        policy,
+    )
+
+    assert normalized.include_images is True
+    assert normalized.include_page_images is True
+
+
+def test_build_service_policy_allows_all_target_types_by_default():
+    policy = build_service_policy(DoclingServeSettings())
+
+    assert policy.allowed_target_types == ALL_TARGET_TYPES
+
+
+def test_build_service_policy_allows_custom_ocr_presets():
+    policy = build_service_policy(
+        DoclingServeSettings(
+            custom_ocr_presets={"korean": {"kind": "rapidocr", "lang": ["korean"]}}
+        )
+    )
+
+    assert "korean" in policy.allowed_ocr_presets
+    validate_convert_options(ConvertDocumentsOptions(ocr_preset="korean"), policy)
+
+
+def test_allowed_ocr_presets_keeps_custom_ocr_presets_selectable():
+    policy = build_service_policy(
+        DoclingServeSettings(
+            allowed_ocr_presets=["rapidocr"],
+            custom_ocr_presets={"korean": {"kind": "rapidocr", "lang": ["korean"]}},
+        )
+    )
+
+    assert policy.allowed_ocr_presets == {"rapidocr", "korean"}
+    with pytest.raises(HTTPException, match="ocr_preset 'easyocr' is not allowed"):
+        validate_convert_options(ConvertDocumentsOptions(ocr_preset="easyocr"), policy)
+
+
+def test_validate_convert_options_rejects_timeout_above_policy():
+    policy = build_service_policy(DoclingServeSettings(max_document_timeout=10))
+
+    with pytest.raises(HTTPException, match="document_timeout exceeds"):
+        validate_convert_options(ConvertDocumentsOptions(document_timeout=11), policy)
+
+
+def test_validate_convert_options_rejects_images_scale_above_policy():
+    policy = build_service_policy(DoclingServeSettings(max_images_scale=1.5))
+
+    with pytest.raises(HTTPException, match="images_scale exceeds"):
+        validate_convert_options(ConvertDocumentsOptions(images_scale=1.6), policy)
+
+
+def test_validate_convert_options_allows_all_image_modes_by_default():
+    policy = build_service_policy(DoclingServeSettings())
+
+    # All three modes should be allowed by default
+    validate_convert_options(
+        ConvertDocumentsOptions(image_export_mode="placeholder"), policy
+    )
+    validate_convert_options(
+        ConvertDocumentsOptions(image_export_mode="referenced"), policy
+    )
+    validate_convert_options(
+        ConvertDocumentsOptions(image_export_mode="embedded"), policy
+    )
+
+
+def test_validate_convert_options_rejects_disallowed_image_mode():
+    policy = build_service_policy(
+        DoclingServeSettings(allowed_image_export_modes=["placeholder", "referenced"])
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_convert_options(
+            ConvertDocumentsOptions(image_export_mode="embedded"), policy
+        )
+
+    assert exc_info.value.status_code == 422
+    assert "image_export_mode 'embedded' is not allowed" in exc_info.value.detail
+    assert "placeholder" in exc_info.value.detail
+    assert "referenced" in exc_info.value.detail
+
+
+def test_validate_convert_options_allows_configured_image_mode():
+    policy = build_service_policy(
+        DoclingServeSettings(allowed_image_export_modes=["placeholder"])
+    )
+
+    # Should allow placeholder
+    validate_convert_options(
+        ConvertDocumentsOptions(image_export_mode="placeholder"), policy
+    )
+
+    # Should reject others
+    with pytest.raises(HTTPException, match=r"image_export_mode.*not allowed"):
+        validate_convert_options(
+            ConvertDocumentsOptions(image_export_mode="referenced"), policy
+        )
+
+
+def test_validate_convert_options_allows_images_scale_at_policy_cap():
+    policy = build_service_policy(DoclingServeSettings(max_images_scale=2.0))
+
+    validate_convert_options(ConvertDocumentsOptions(images_scale=2.0), policy)
+
+
+def test_build_service_policy_allows_supported_pipelines_by_default():
+    policy = build_service_policy(DoclingServeSettings())
+
+    assert policy.allowed_pipelines == {p.value for p in SUPPORTED_PIPELINES}
+    assert policy.default_pipeline == "standard"
+
+
+def test_default_pipeline_outside_allowed_pipelines_fails_startup():
+    with pytest.raises(ValueError, match=r"default_pipeline 'standard'.*\['vlm'\]"):
+        build_service_policy(DoclingServeSettings(allowed_pipelines=["vlm"]))
+
+
+# `asr` exists in docling but jobkit cannot dispatch it, so every request
+# would fail; it must be rejected at startup like an unknown name.
+@pytest.mark.parametrize("pipeline", ["asr", "VLM", "unknown"])
+def test_unsupported_allowed_pipeline_fails_startup(pipeline):
+    with pytest.raises(ValueError, match=rf"allowed_pipelines.*{pipeline}"):
+        build_service_policy(
+            DoclingServeSettings(allowed_pipelines=[pipeline], default_pipeline="vlm")
+        )
+
+
+def test_unsupported_default_pipeline_fails_startup():
+    with pytest.raises(ValueError, match="default_pipeline 'asr'"):
+        build_service_policy(DoclingServeSettings(default_pipeline="asr"))
+
+
+def test_validate_convert_options_accepts_omitted_pipeline():
+    policy = build_service_policy(
+        DoclingServeSettings(allowed_pipelines=["vlm"], default_pipeline="vlm")
+    )
+
+    # jobkit resolves the omitted pipeline to the default, which is allowed.
+    validate_convert_options(
+        normalize_convert_options(ConvertDocumentsOptions(), policy), policy
+    )
+
+
+def test_validate_convert_options_rejects_disallowed_pipeline():
+    policy = build_service_policy(
+        DoclingServeSettings(allowed_pipelines=["vlm"], default_pipeline="vlm")
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_convert_options(ConvertDocumentsOptions(pipeline="standard"), policy)
+
+    assert exc_info.value.status_code == 422
+    assert exc_info.value.detail == (
+        "pipeline 'standard' is not allowed. Allowed values: ['vlm']."
+    )
+
+
+def test_validate_convert_options_allows_configured_pipeline():
+    policy = build_service_policy(
+        DoclingServeSettings(allowed_pipelines=["vlm"], default_pipeline="vlm")
+    )
+
+    validate_convert_options(ConvertDocumentsOptions(pipeline="vlm"), policy)
+
+
+def test_pipeline_settings_reach_the_converter_manager(monkeypatch):
+    from docling_serve import orchestrator_factory
+
+    settings = orchestrator_factory.docling_serve_settings
+    monkeypatch.setattr(settings, "default_pipeline", "vlm")
+    monkeypatch.setattr(settings, "allowed_pipelines", ["vlm"])
+
+    config = orchestrator_factory._build_cm_config()
+
+    assert config.default_pipeline == "vlm"
+    assert config.allowed_pipelines == ["vlm"]
+
+
+def test_capabilities_report_allowed_and_default_pipeline():
+    settings = DoclingServeSettings(
+        allowed_pipelines=["vlm", "standard"], default_pipeline="vlm"
+    )
+
+    capabilities = build_capabilities(
+        settings, build_service_policy(settings), manager=object()
+    )
+
+    assert capabilities.pipelines.allowed == ["standard", "vlm"]
+    assert capabilities.pipelines.default == "vlm"
+
+
+def test_convert_sources_request_rejects_s3_inputs_at_model_layer():
+    with pytest.raises(ValidationError):
+        ConvertSourcesRequest(
+            options=ConvertDocumentsOptions(),
+            sources=[
+                S3SourceRequest(
+                    endpoint="s3.example.com",
+                    access_key="key",
+                    secret_key="secret",
+                    bucket="bucket",
+                )
+            ],
+            target=S3Target(
+                endpoint="s3.example.com",
+                access_key="key",
+                secret_key="secret",
+                bucket="bucket",
+            ),
+        )
+
+
+def test_normalize_convert_request_preserves_sources_and_target():
+    policy = build_service_policy(DoclingServeSettings())
+    request = ConvertSourcesRequest(
+        options=ConvertDocumentsOptions(document_timeout=None),
+        sources=[HttpSourceRequest(url="https://example.com/test.pdf", headers={})],
+        target=InBodyTarget(),
+    )
+
+    normalized = normalize_request(request, policy)
+
+    assert normalized.sources == request.sources
+    assert normalized.target == request.target
+    assert normalized.options.document_timeout == policy.max_document_timeout
+
+
+def test_normalize_convert_request_works_for_convert_sources_request():
+    policy = build_service_policy(DoclingServeSettings())
+    request = ConvertSourcesRequest(
+        options=ConvertDocumentsOptions(document_timeout=None),
+        sources=[HttpSourceRequest(url="https://example.com/test.pdf", headers={})],
+        target=InBodyTarget(),
+    )
+
+    normalized = normalize_request(request, policy)
+
+    assert isinstance(normalized, ConvertSourcesRequest)
+    assert normalized.sources == request.sources
+    assert normalized.options.document_timeout == policy.max_document_timeout
+
+
+def test_validate_convert_request_rejects_presigned_url_when_storage_disabled():
+    policy = build_service_policy(DoclingServeSettings(artifact_storage_enabled=False))
+    request = ConvertSourcesRequest(
+        sources=[HttpSourceRequest(url="https://example.com/test.pdf", headers={})],
+        target=PresignedUrlTarget(),
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_convert_request(request, policy)
+
+    assert exc_info.value.status_code == 422
+    assert "artifact storage" in exc_info.value.detail.lower()
+
+
+def test_validate_convert_request_rejects_too_many_sources():
+    policy = build_service_policy(DoclingServeSettings(max_sources_per_request=2))
+    request = ConvertSourcesRequest(
+        sources=[
+            HttpSourceRequest(url="https://example.com/a.pdf", headers={}),
+            HttpSourceRequest(url="https://example.com/b.pdf", headers={}),
+            HttpSourceRequest(url="https://example.com/c.pdf", headers={}),
+        ],
+        target=InBodyTarget(),
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_convert_request(request, policy)
+
+    assert exc_info.value.status_code == 422
+    assert "Too many sources" in exc_info.value.detail
+
+
+def test_validate_chunk_request_rejects_too_many_sources():
+    policy = build_service_policy(DoclingServeSettings(max_sources_per_request=2))
+    request = make_request_model(HybridChunkerOptions)(
+        sources=[
+            HttpSourceRequest(url="https://example.com/a.pdf", headers={}),
+            HttpSourceRequest(url="https://example.com/b.pdf", headers={}),
+            HttpSourceRequest(url="https://example.com/c.pdf", headers={}),
+        ],
+        chunking_options=HybridChunkerOptions(),
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_chunk_request(request, policy)
+
+    assert exc_info.value.status_code == 422
+    assert "Too many sources" in exc_info.value.detail
+
+
+def test_validate_convert_request_allows_presigned_url_when_storage_enabled():
+    policy = build_service_policy(DoclingServeSettings(artifact_storage_enabled=True))
+    request = ConvertSourcesRequest(
+        sources=[HttpSourceRequest(url="https://example.com/test.pdf", headers={})],
+        target=PresignedUrlTarget(),
+    )
+
+    validate_convert_request(request, policy)
+
+
+def test_validate_batch_convert_request_rejects_s3_source_with_presigned_target():
+    policy = build_service_policy(DoclingServeSettings(artifact_storage_enabled=True))
+    request = BatchConvertSourcesRequest(
+        sources=[
+            S3SourceRequest(
+                endpoint="s3.example.com",
+                access_key="key",
+                secret_key="secret",
+                bucket="bucket",
+            )
+        ],
+        target=PresignedUrlTarget(),
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        validate_batch_convert_request(request, policy)
+
+    assert exc_info.value.status_code == 422
+    assert "require a storage target" in exc_info.value.detail
+
+
+def test_validate_batch_convert_request_allows_s3_source_with_s3_target():
+    policy = build_service_policy(DoclingServeSettings())
+    request = BatchConvertSourcesRequest(
+        sources=[
+            S3SourceRequest(
+                endpoint="s3.example.com",
+                access_key="key",
+                secret_key="secret",
+                bucket="bucket",
+            )
+        ],
+        target=S3Target(
+            endpoint="s3.example.com",
+            access_key="key",
+            secret_key="secret",
+            bucket="converted",
+        ),
+    )
+
+    validate_batch_convert_request(request, policy)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        AzureBlobSourceRequest(
+            account_name="acct",
+            container="incoming",
+            connection_string="UseDevelopmentStorage=true",
+        ),
+        GoogleCloudStorageSourceRequest(bucket="incoming"),
+        GoogleDriveSourceRequest(
+            path_id="folder-123",
+            refresh_token="refresh-token",
+            credentials_path="/tmp/client-secret.json",
+        ),
+    ],
+)
+def test_validate_batch_convert_request_allows_new_expandable_sources_with_storage_target(
+    source,
+):
+    policy = build_service_policy(DoclingServeSettings())
+    request = BatchConvertSourcesRequest(
+        sources=[source],
+        target=S3Target(
+            endpoint="s3.example.com",
+            access_key="key",
+            secret_key="secret",
+            bucket="converted",
+        ),
+    )
+
+    validate_batch_convert_request(request, policy)
+
+
+def test_validate_target_kind_rejects_disallowed_target():
+    policy = build_service_policy(DoclingServeSettings(allowed_target_types=["zip"]))
+
+    with pytest.raises(HTTPException, match="target kind 'inbody' is not allowed"):
+        validate_target_kind("inbody", policy)
+
+
+def test_validate_batch_convert_request_allows_http_source_with_s3_target():
+    policy = build_service_policy(DoclingServeSettings())
+    request = BatchConvertSourcesRequest(
+        sources=[HttpSourceRequest(url="https://example.com/test.pdf", headers={})],
+        target=S3Target(
+            endpoint="s3.example.com",
+            access_key="key",
+            secret_key="secret",
+            bucket="converted",
+        ),
+    )
+
+    validate_batch_convert_request(request, policy)
+
+
+@pytest.mark.parametrize("payload", [{}, {"targets": []}])
+def test_validate_batch_convert_request_rejects_expandable_source_without_target(
+    payload,
+):
+    """An omitted target leaves nowhere for an expanded bucket to be written.
+
+    `target` and `targets` are both optional on the batch model, so the
+    effective target list can be empty and the pairing check has to run on
+    that case too.
+    """
+    policy = build_service_policy(DoclingServeSettings())
+    request = BatchConvertSourcesRequest(
+        sources=[
+            S3SourceRequest(
+                endpoint="s3.example.com",
+                access_key="key",
+                secret_key="secret",
+                bucket="incoming",
+            )
+        ],
+        **payload,
+    )
+
+    with pytest.raises(HTTPException, match="require a storage target"):
+        validate_batch_convert_request(request, policy)
+
+
+def test_validate_batch_convert_request_allows_non_expandable_source_without_target():
+    """Only expandable sources need a target; file/http must stay accepted."""
+    policy = build_service_policy(DoclingServeSettings())
+    request = BatchConvertSourcesRequest(
+        sources=[HttpSourceRequest(url="https://example.com/test.pdf", headers={})]
+    )
+
+    validate_batch_convert_request(request, policy)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        AzureBlobTarget(
+            account_name="acct",
+            container="converted",
+            connection_string="UseDevelopmentStorage=true",
+        ),
+        GoogleCloudStorageTarget(bucket="converted"),
+        GoogleDriveTarget(
+            path_id="folder-123",
+            refresh_token="refresh-token",
+            credentials_path="/tmp/client-secret.json",
+        ),
+    ],
+)
+def test_validate_convert_request_allows_http_source_with_storage_target(target):
+    policy = build_service_policy(DoclingServeSettings())
+    request = ConvertSourcesRequest(
+        sources=[HttpSourceRequest(url="https://example.com/test.pdf", headers={})],
+        target=target,
+    )
+
+    validate_convert_request(request, policy)
+
+
+def test_normalize_batch_convert_request_sets_default_timeout():
+    policy = build_service_policy(DoclingServeSettings())
+    request = BatchConvertSourcesRequest(
+        options=ConvertDocumentsOptions(document_timeout=None),
+        sources=[HttpSourceRequest(url="https://example.com/test.pdf", headers={})],
+        target=PresignedUrlTarget(),
+    )
+
+    normalized = normalize_request(request, policy)
+
+    assert isinstance(normalized, BatchConvertSourcesRequest)
+    assert normalized.options.document_timeout == policy.max_document_timeout
+
+
+def test_validate_convert_request_rejects_disallowed_target_type():
+    policy = build_service_policy(DoclingServeSettings(allowed_target_types=["zip"]))
+    request = ConvertSourcesRequest(
+        options=ConvertDocumentsOptions(),
+        sources=[HttpSourceRequest(url="https://example.com/test.pdf", headers={})],
+        target=InBodyTarget(),
+    )
+
+    with pytest.raises(HTTPException, match="target kind 'inbody' is not allowed"):
+        validate_convert_request(request, policy)
+
+
+def test_build_service_policy_allows_all_source_types_by_default():
+    policy = build_service_policy(DoclingServeSettings())
+
+    assert policy.allowed_source_types == ALL_SOURCE_TYPES
+    assert ALL_SOURCE_TYPES == frozenset(
+        {
+            "file",
+            "http",
+            "s3",
+            "azure_blob",
+            "google_cloud_storage",
+            "google_drive",
+        }
+    )
+
+
+def test_source_kinds_supports_nested_known_and_generic_union():
+    class KnownSource(BaseModel):
+        kind: Literal["known"] = "known"
+
+    class GenericSource(BaseModel):
+        kind: str
+
+    known = Annotated[KnownSource, Field(discriminator="kind")]
+    source = Annotated[known | GenericSource, BeforeValidator(lambda value: value)]
+
+    assert _source_kinds(source) == frozenset({"known"})
+
+
+@pytest.mark.parametrize("source_kind", ["ftp", "local_path"])
+def test_unavailable_allowed_source_type_fails_startup(source_kind):
+    with pytest.raises(ValueError, match=rf"allowed_source_types.*{source_kind}"):
+        build_service_policy(
+            DoclingServeSettings(allowed_source_types=["http", source_kind])
+        )
+
+
+def test_validate_source_target_pairing_allows_expandable_source_with_database_target():
+    policy = build_service_policy(DoclingServeSettings())
+    request = BatchConvertSourcesRequest(
+        options=ConvertDocumentsOptions(),
+        sources=[
+            AzureBlobSourceRequest(
+                account_name="devstoreaccount1",
+                connection_string="UseDevelopmentStorage=true",
+                container="docs",
+            )
+        ],
+        target=AzureBlobTarget(
+            account_name="devstoreaccount1",
+            connection_string="UseDevelopmentStorage=true",
+            container="results",
+        ),
+    )
+
+    validate_source_target_pairing(request.sources, request.target, policy)
+
+
+def test_build_batch_request_model_keeps_target_and_targets_optional():
+    policy = build_service_policy(DoclingServeSettings())
+
+    model = build_batch_request_model(policy)
+
+    assert model.model_fields["target"].is_required() is False
+    assert model.model_fields["target"].default is None
+    assert model.model_fields["targets"].is_required() is False
+    assert model.model_fields["targets"].default is None
+    assert model.model_json_schema().get("required") == ["sources"]
+
+
+def test_connector_without_json_schema_fails_startup(monkeypatch):
+    from docling_serve import policy as policy_module
+
+    class Unsupported:
+        pass
+
+    class BadSchemaSource(BaseModel):
+        model_config = ConfigDict(arbitrary_types_allowed=True)
+
+        kind: Literal["bad_schema"] = "bad_schema"
+        value: Unsupported
+
+    class BadSchemaProcessor(BaseSourceProcessor):
+        @classmethod
+        def get_config_types(cls):
+            return (BadSchemaSource,)
+
+    factory = SourceConnectorFactory()
+    factory.load_from_plugins()
+    factory.register(BadSchemaProcessor, "bad_plugin", __name__)
+    monkeypatch.setattr(
+        policy_module,
+        "get_source_connector_factory",
+        lambda allow_external_plugins=False: factory,
+    )
+    policy = build_service_policy(
+        DoclingServeSettings(allowed_source_types=["bad_schema"])
+    )
+
+    with pytest.raises(ValueError, match=r"bad_schema.*JSON Schema"):
+        build_batch_request_model(policy)
+
+
+@pytest.mark.parametrize("target_kind", ["unknown", "local_path"])
+def test_unavailable_allowed_target_type_fails_startup(target_kind):
+    with pytest.raises(ValueError, match=rf"allowed_target_types.*{target_kind}"):
+        build_service_policy(DoclingServeSettings(allowed_target_types=[target_kind]))
+
+
+def test_validate_convert_request_accepts_file_even_when_excluded_from_allowed_source_types():
+    # allowed_source_types governs storage connectors on the batch endpoint;
+    # inline kinds (file, http) are always accepted on the convert endpoint.
+    policy = build_service_policy(DoclingServeSettings(allowed_source_types=["http"]))
+    request = ConvertSourcesRequest(
+        options=ConvertDocumentsOptions(),
+        sources=[FileSourceRequest(base64_string="", filename="a.pdf")],
+        target=InBodyTarget(),
+    )
+
+    # Must not raise even though "file" is absent from allowed_source_types.
+    validate_convert_request(request, policy)
+
+
+def test_validate_batch_convert_request_rejects_disallowed_source_type():
+    policy = build_service_policy(DoclingServeSettings(allowed_source_types=["http"]))
+    request = BatchConvertSourcesRequest(
+        sources=[
+            S3SourceRequest(
+                endpoint="s3.example.com",
+                access_key="key",
+                secret_key="secret",
+                bucket="bucket",
+            )
+        ],
+        target=S3Target(
+            endpoint="s3.example.com",
+            access_key="key",
+            secret_key="secret",
+            bucket="converted",
+        ),
+    )
+
+    with pytest.raises(HTTPException, match="source kind 's3' is not allowed"):
+        validate_batch_convert_request(request, policy)

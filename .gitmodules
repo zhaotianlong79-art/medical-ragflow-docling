@@ -1,9 +1,0 @@
-[submodule "ragflow"]
-	path = upstream/ragflow
-	url = https://github.com/infiniflow/ragflow.git
-[submodule "docling"]
-	path = upstream/docling
-	url = https://github.com/docling-project/docling.git
-[submodule "docling-serve"]
-	path = upstream/docling-serve
-	url = https://github.com/docling-project/docling-serve.git
