@@ -1,0 +1,17 @@
+services:
+  ragflow-cpu:
+    image: ragflow-docling-combined:0.2.0
+    build:
+      context: ../../../lite
+      dockerfile: Dockerfile.combined
+    init: true
+    environment:
+      DOCLING_SERVER_URL: http://127.0.0.1:5001
+      DOCLING_DO_OCR: "false"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl -fsS http://127.0.0.1:5001/ready >/dev/null && curl -fsS http://127.0.0.1:9380/api/v1/system/healthz >/dev/null
+      interval: 5s
+      timeout: 3s
+      retries: 24

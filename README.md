@@ -2,21 +2,28 @@
 
 一个用于文档解析、知识库检索和带引用问答的本地项目。Docling Serve 解析 PDF，RAGFlow 负责切片、索引和检索，Elasticsearch 存储索引，Ollama 提供 Embedding 和聊天模型。部署配置和版本选择见 [DECISIONS.md](DECISIONS.md)。
 
-## 轻量 Docker 部署
+## 合并镜像部署
 
-轻量版是一个独立的文档检索 API。它使用 Docling 的原生 PDF 文本提取和 SQLite 全文索引，单容器运行。支持上传带文本层的 PDF、按页切片、检索原文并返回页码。扫描件 OCR、表格结构识别、向量检索和生成式问答使用下文的完整部署。
+`ragflow-docling-combined:0.2.0` 在一个容器中运行 RAGFlow 和轻量 Docling。RAGFlow 通过容器内的 `127.0.0.1:5001` 调用 Docling 解析 PDF，再切片、索引和检索。Compose 启动 RAGFlow 所需的数据库、搜索、对象存储和消息队列。模型可以连接已有服务，或用下方的 Ollama 配置。
 
 ```sh
-docker compose -f compose.lite.yml up -d --build
-curl -fsS http://127.0.0.1:8090/health
-curl -fsS -X POST http://127.0.0.1:8090/documents \
-  -H 'Content-Type: application/pdf' --data-binary @lite/example.pdf
-curl -fsSG http://127.0.0.1:8090/search --data-urlencode 'q=report collection'
+export COMPOSE_PROFILES=elasticsearch,cpu,metadata-mysql
+docker compose -f compose.lite.yml up -d --build --wait
 ```
 
-启动后可在 [API 文档](http://127.0.0.1:8090/docs) 试用接口。默认监听本机 8090 端口，索引保存在 Docker 命名卷中。镜像可用 `docker save ragflow-docling-lite:0.1.0 -o ragflow-docling-lite.tar` 导出，接收方用 `docker load -i ragflow-docling-lite.tar` 导入，并用 `docker compose -f compose.lite.yml up -d --no-build` 启动。
+打开 [RAGFlow](http://127.0.0.1:8080)，配置可用的 Embedding 和聊天模型。在 General 知识库中把 PDF 解析器设为 Docling，上传 `lite/example.pdf`，检索 `When does the report collection desk close on Friday?`。预期命中第 1 页的 `16:45` 条款。
 
-预构建镜像目前已在 Apple Silicon 的 `linux/arm64` 环境验证。其他架构可以用上方命令在目标机器上构建。
+如果需要 Compose 同时启动 Ollama，运行前把 `COMPOSE_PROFILES` 设置为 `elasticsearch,cpu,metadata-mysql,local-model`，再按完整部署中的模型步骤下载和配置模型。模型下载命令使用 `docker compose -f compose.lite.yml exec ollama`。
+
+导出与导入镜像：
+
+```sh
+docker save ragflow-docling-combined:0.2.0 | gzip > ragflow-docling-combined.tar.gz
+docker load -i ragflow-docling-combined.tar.gz
+docker compose -f compose.lite.yml up -d --no-build --wait
+```
+
+轻量解析器支持带文本层的 PDF，并返回文本、页码和区域坐标。扫描件 OCR 和表格结构识别使用完整部署。合并版与完整部署共享服务名和端口，在同一台机器上切换时，可先用原先的 Compose 文件执行 `stop`，保留数据卷。只需要原生 PDF 提取和 SQLite 检索时，可使用 `compose.extract.yml`。
 
 ## 完整部署
 

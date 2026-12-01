@@ -1,16 +1,15 @@
-name: ragflow-docling-lite
+name: medical-ai
+include:
+  - path:
+      - upstream/ragflow/docker/docker-compose.yml
+      - ragflow.override.yml
+      - ragflow.combined.override.yml
 services:
-  api:
-    build: ./lite
-    image: ragflow-docling-lite:0.1.0
-    ports:
-      - "127.0.0.1:8090:8080"
+  ollama:
+    profiles: [local-model]
+    image: ollama/ollama:0.40.19
+    networks: [ragflow]
     volumes:
-      - index:/data
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
+      - ollama_models:/root/.ollama
 volumes:
-  index:
+  ollama_models:

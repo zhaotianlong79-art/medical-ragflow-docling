@@ -1,0 +1,17 @@
+FROM python:3.12-slim-bookworm AS parser
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt \
+    && useradd --system --uid 10001 --no-create-home lite \
+    && install -d -o lite -g lite /data
+COPY app.py .
+FROM infiniflow/ragflow:v1.0.0
+COPY --from=parser /usr/local/bin/python3.12 /usr/local/bin/python3.12
+COPY --from=parser /usr/local/lib/libpython3.12.so.1.0 /usr/local/lib/libpython3.12.so.1.0
+COPY --from=parser /usr/local/lib/python3.12 /usr/local/lib/python3.12
+COPY --from=parser /app/app.py /opt/docling-lite/app.py
+RUN ldconfig && mkdir -p /data \
+    && PYTHONPATH=/opt/docling-lite python3.12 -c 'import app'
+COPY entrypoint-combined.sh /usr/local/bin/entrypoint-combined.sh
+ENTRYPOINT ["/bin/bash", "/usr/local/bin/entrypoint-combined.sh"]
